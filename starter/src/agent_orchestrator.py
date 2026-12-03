@@ -1565,7 +1565,7 @@ def configure_memory(runtime_arn: str) -> str:
     #         'namespaces': ['/summaries/{actorId}/{sessionId}']}}]
     #   - clientToken (e.g. str(uuid.uuid4())) for idempotency
     # Store the API response in `response`.
-        response = agentcore_control.create_memory(
+    response = agentcore_control.create_memory(
         name=memory_name,
         description=(
             "NovaMart customer support conversational memory "
