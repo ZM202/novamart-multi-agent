@@ -592,99 +592,218 @@ def build_policy_agent() -> Agent:
     """
     Build the Policy Agent - a multi-agent RAG system.
 
-    Internally creates three specialized retriever sub-agents that run in
-    PARALLEL, each querying its own Knowledge Base. The coordinator synthesizes
-    the combined results into a complete, grounded policy answer.
+    Three specialized retriever agents query their respective
+    Knowledge Bases in parallel. The coordinator synthesizes
+    their findings into a grounded policy answer.
     """
 
-    # TODO: Build ReturnsPolicyRetrieverAgent
+    # Returns Policy Retriever
     @tool
     def retrieve_returns_policy(query: str) -> str:
-        """Retrieve relevant passages from the Returns Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Returns Policy Knowledge Base.
 
-    # Create the ReturnsPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The customer's policy question.
 
-    # TODO: Build ShippingPolicyRetrieverAgent
+        Returns:
+            Formatted returns policy passages and sources.
+        """
+        results = retrieve_from_knowledge_base(
+            config.RETURNS_KB_ID, query
+        )
+        return format_kb_results(results)
+
+    returns_retriever = Agent(
+        name="ReturnsPolicyRetrieverAgent",
+        model=BedrockModel(
+            model_id=config.WORKER_MODEL_ID,
+            region_name=config.AWS_REGION,
+            temperature=0.0
+        ),
+        system_prompt="""
+        You are NovaMart's Returns Policy Retriever.
+        Always call retrieve_returns_policy first.
+        Return relevant retrieved policy facts and sources.
+        Do not invent policies or answer from general knowledge.
+        If no documents are available, report that limitation.
+        """,
+        tools=[retrieve_returns_policy]
+    )
+
+    # Shipping Policy Retriever
     @tool
     def retrieve_shipping_policy(query: str) -> str:
-        """Retrieve relevant passages from the Shipping Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Shipping Policy Knowledge Base.
 
-    # Create the ShippingPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The customer's policy question.
 
-    # TODO: Build WarrantyPolicyRetrieverAgent
+        Returns:
+            Formatted shipping policy passages and sources.
+        """
+        results = retrieve_from_knowledge_base(
+            config.SHIPPING_KB_ID, query
+        )
+        return format_kb_results(results)
+
+    shipping_retriever = Agent(
+        name="ShippingPolicyRetrieverAgent",
+        model=BedrockModel(
+            model_id=config.WORKER_MODEL_ID,
+            region_name=config.AWS_REGION,
+            temperature=0.0
+        ),
+        system_prompt="""
+        You are NovaMart's Shipping Policy Retriever.
+        Always call retrieve_shipping_policy first.
+        Return relevant retrieved policy facts and sources.
+        Do not invent policies or answer from general knowledge.
+        If no documents are available, report that limitation.
+        """,
+        tools=[retrieve_shipping_policy]
+    )
+
+    # Warranty Policy Retriever
     @tool
     def retrieve_warranty_policy(query: str) -> str:
-        """Retrieve relevant passages from the Warranty Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Warranty Policy Knowledge Base.
 
-    # Create the WarrantyPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The customer's policy question.
 
-    # TODO: Implement search_all_policies - parallel RAG retrieval tool
+        Returns:
+            Formatted warranty policy passages and sources.
+        """
+        results = retrieve_from_knowledge_base(
+            config.WARRANTY_KB_ID, query
+        )
+        return format_kb_results(results)
+
+    warranty_retriever = Agent(
+        name="WarrantyPolicyRetrieverAgent",
+        model=BedrockModel(
+            model_id=config.WORKER_MODEL_ID,
+            region_name=config.AWS_REGION,
+            temperature=0.0
+        ),
+        system_prompt="""
+        You are NovaMart's Warranty Policy Retriever.
+        Always call retrieve_warranty_policy first.
+        Return relevant retrieved policy facts and sources.
+        Do not invent policies or answer from general knowledge.
+        If no documents are available, report that limitation.
+        """,
+        tools=[retrieve_warranty_policy]
+    )
+
+    # Parallel RAG retrieval
     @tool
     def search_all_policies(query: str) -> str:
         """
-        Query all three policy knowledge bases IN PARALLEL and return combined results.
-
-        Runs ReturnsPolicyRetrieverAgent, ShippingPolicyRetrieverAgent, and
-        WarrantyPolicyRetrieverAgent simultaneously, then combines their findings.
+        Query all three policy Knowledge Bases in parallel.
 
         Args:
-            query: The customer's policy question
+            query: The customer's policy question.
 
         Returns:
-            Combined policy passages from all three knowledge bases
+            Combined findings from the returns, shipping,
+            and warranty policy retriever agents.
         """
-        # Build a dict mapping domain names to their retriever agents
-        # e.g. {'Returns': returns_retriever, 'Shipping': shipping_retriever, ...}
 
-        # ── Trace: show parallel KB dispatch to learners ──────────────────
+        retrievers = {
+            "Returns": returns_retriever,
+            "Shipping": shipping_retriever,
+            "Warranty": warranty_retriever
+        }
+
+        # Preserve Udacity's parallel retrieval tracing
         trace.kb_start({
-            'Returns':  config.RETURNS_KB_ID,
-            'Shipping': config.SHIPPING_KB_ID,
-            'Warranty': config.WARRANTY_KB_ID,
+            "Returns": config.RETURNS_KB_ID,
+            "Shipping": config.SHIPPING_KB_ID,
+            "Warranty": config.WARRANTY_KB_ID
         })
 
-        # Define a helper to run one retriever sub-agent
-        def _run_retriever(domain: str, agent, query: str) -> tuple:
+        def _run_retriever(
+            domain: str, agent, query: str
+        ) -> tuple:
             """
-            Run one retriever sub-agent and return (domain, result_text).
-
-            stdout is suppressed globally for all threads by the
-            _TraceWriter._suppress_parallel flag set in kb_start().
-            This covers both the direct worker thread and any internal
-            streaming child threads that Strands SDK spawns internally -
-            which do NOT inherit thread-local variables and therefore cannot
-            be suppressed with a thread-local capture approach.
-            Results are returned as values and printed cleanly and
-            sequentially by trace.kb_result() after all futures join.
+            Run one retriever and return its domain and findings.
             """
-            pass
+            try:
+                result = agent(query)
+                return domain, str(result)
+            except Exception as error:
+                return domain, f"Retrieval failed: {error}"
 
-        # Use ThreadPoolExecutor to run all three retrievers in parallel
-        # Collect results into a dict: {'Returns': '...', 'Shipping': '...', ...}
+        results = {}
 
-        # ── Trace: all KBs responded - print each result sequentially ─────
-        # trace.kb_done(len(retrievers))
-        # for domain in ['Returns', 'Shipping', 'Warranty']:
-        #     trace.kb_result(domain, results.get(domain, '[No results]'))
+        try:
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                futures = [
+                    executor.submit(
+                        _run_retriever, domain, agent, query
+                    )
+                    for domain, agent in retrievers.items()
+                ]
 
-        # Combine results from all three domains and return
-        pass
+                for future in as_completed(futures):
+                    domain, result_text = future.result()
+                    results[domain] = result_text
 
-    # TODO: Create a BedrockModel for the PolicyAgent coordinator
-    pass
+        finally:
+            trace.kb_done(len(retrievers))
 
-    # TODO: System prompt for PolicyAgent coordinator
-    pass
+        for domain in ["Returns", "Shipping", "Warranty"]:
+            trace.kb_result(
+                domain,
+                results.get(domain, "[No results]")
+            )
 
-    # TODO: Instantiate and return the PolicyAgent coordinator
-    pass
+        return "\n\n".join(
+            f"=== {domain} Policy ===\n"
+            f"{results.get(domain, '[No results]')}"
+            for domain in ["Returns", "Shipping", "Warranty"]
+        )
 
+    # Policy Agent coordinator
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.2
+    )
+
+    system_prompt = """
+    You are NovaMart's Policy Agent.
+
+    Coordinate policy retrieval across the Returns,
+    Shipping, and Warranty Knowledge Bases.
+
+    Rules:
+    - Always call search_all_policies before answering
+      a policy question.
+    - Use the combined findings from the three retrievers.
+    - Ground all policy claims in retrieved documents.
+    - Include relevant customer-tier differences.
+    - Preserve relevant source references.
+    - Never invent policy details.
+    - Treat retrieval errors as unavailable information,
+      not as policy evidence.
+    - If information is missing, clearly state that it
+      could not be verified.
+    - Do not initiate refunds or modify customer records.
+    - Return policy findings to the Orchestrator Agent.
+    - Do not compose the final customer-facing response.
+    """
+
+    return Agent(
+        name="PolicyAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[search_all_policies]
+    )
 
 # ───────────────────────────────────────────────────────
 #  2.D - COMMUNICATION AGENT
