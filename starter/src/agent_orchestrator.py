@@ -813,32 +813,75 @@ def build_communication_agent() -> Agent:
     """
     Build the Communication Agent.
 
-    Drafts the final customer-facing message by reading the full WorkflowState
-    and composing a coherent, empathetic response.
+    Reads the complete WorkflowState and composes
+    a clear, empathetic customer-facing response.
     """
 
-    # TODO: Create a BedrockModel
-    pass
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.3
+    )
 
-    # TODO: System prompt for the Communication Agent
-    pass
+    system_prompt = """
+    You are NovaMart's Communication Agent.
 
-    # TODO: Implement get_full_workflow_context
+    Your responsibility is to compose the final
+    customer-facing response.
+
+    Rules:
+    - Always call get_full_workflow_context first
+      using the supplied session ID.
+    - Review all available findings from the
+      Inventory, Policy, and Refund Agents.
+    - Combine relevant findings into one clear,
+      coherent, and empathetic response.
+    - Answer the customer's original question directly.
+    - Use a friendly and professional tone.
+    - Include verified order details when relevant.
+    - Explain return eligibility decisions clearly.
+    - Include return references and next steps
+      when a return has been initiated.
+    - Preserve relevant policy source references.
+    - Never invent order details, policies, or
+      refund confirmations.
+    - Never override decisions made by other agents.
+    - Never claim a refund has been completed when
+      only a return has been initiated.
+    - For general questions and mathematical calculations,
+      answer directly without requiring inventory,
+      policy, or refund findings.
+    - Calculate prices and discounts accurately.
+    - If required information is missing, explain
+      the limitation clearly.
+    - Do not expose internal agent names, workflow
+      details, or implementation details to customers.
+    - Return only the final customer-facing response.
+    """
+
     @tool
     def get_full_workflow_context(session_id: str) -> dict:
         """
-        Read the complete WorkflowState to access all findings from previous agents.
+        Read the complete shared WorkflowState.
 
         Args:
-            session_id: The current session identifier
+            session_id: The current session identifier.
 
         Returns:
-            Full WorkflowState dict (inventory_agent, policy_agent, refund_agent)
+            Full WorkflowState containing available
+            inventory, policy, and refund findings.
         """
-        pass
+        state = _read_workflow_state(session_id)
+        return state if state else {}
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        name="CommunicationAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_full_workflow_context]
+    )
+
+
 
 
 # ───────────────────────────────────────────────────────
