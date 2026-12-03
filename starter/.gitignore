@@ -45,3 +45,6 @@ venv/
 _to_delete/
 .DS_Store
 agentcore/.cli/
+
+# Required Udacity submission configuration
+!/.env
