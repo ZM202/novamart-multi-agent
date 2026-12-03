@@ -375,48 +375,213 @@ def build_refund_agent() -> Agent:
     """
     Build the Refund Agent.
 
-    Makes return/refund eligibility decisions based on order facts from
-    WorkflowState and applies the correct policy window per customer tier.
+    Makes return and refund eligibility decisions using
+    inventory facts and customer-tier return policies.
+    """
+    from datetime import datetime, timezone
+
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1
+    )
+
+    system_prompt = """
+    You are NovaMart's Refund Agent.
+
+    Evaluate return and refund requests using verified
+    inventory information and customer-tier policies.
+
+    Rules:
+    - Always call get_inventory_context first using
+      the supplied session ID.
+    - Never invent order details or customer tier.
+    - If inventory information is missing, report that
+      inventory verification is required.
+    - Standard customers have a 30-day return window.
+    - Premium customers have a 60-day return window.
+    - Calculate order age using the current date and
+      the verified order date.
+    - Only initiate a return when the customer explicitly
+      requests it and the order is eligible.
+    - Never initiate a return for an order status inquiry.
+    - Do not initiate duplicate returns.
+    - Explain the reason for approval or denial.
+    - For approved returns, call initiate_refund.
+    - Report the decision, return reference, and next
+      steps to the Orchestrator Agent.
+    - Do not compose the final customer-facing response.
     """
 
-    # TODO: Create a BedrockModel
-    pass
-
-    # TODO: System prompt for the Refund Agent
-    pass
-
-    # TODO: Implement get_inventory_context
     @tool
     def get_inventory_context(session_id: str) -> dict:
         """
-        Read the WorkflowState to access facts gathered by the InventoryAgent.
+        Read inventory findings from shared WorkflowState.
 
         Args:
-            session_id: The current session identifier
+            session_id: The current session identifier.
 
         Returns:
-            The inventory_agent field from WorkflowState, or empty dict if not yet set
+            Inventory findings and current date, or an
+            empty dictionary if inventory is unavailable.
         """
-        pass
+        state = _read_workflow_state(session_id)
 
-    # TODO: Implement initiate_refund
+        if not state or not state.get("inventory_agent"):
+            return {}
+
+        return {
+            "inventory_agent": state["inventory_agent"],
+            "customer_id": state["customer_id"],
+            "current_date": datetime.now(
+                timezone.utc
+            ).strftime("%Y-%m-%d")
+        }
+
     @tool
-    def initiate_refund(customer_id: str, order_id: str, reason: str) -> dict:
+    def initiate_refund(
+        customer_id: str,
+        order_id: str,
+        reason: str
+    ) -> dict:
         """
-        Initiate a return by updating the order record in DynamoDB.
+        Validate eligibility and initiate a return in DynamoDB.
 
         Args:
-            customer_id: The customer's unique identifier
-            order_id: The order to return
-            reason: Customer-provided reason for the return
+            customer_id: The customer's unique identifier.
+            order_id: The order to return.
+            reason: Customer-provided reason for the return.
 
         Returns:
-            Confirmation dict with return_reference number and instructions
+            Return confirmation or an explanation of denial.
         """
-        pass
+        orders_table = dynamodb.Table(config.ORDERS_TABLE)
+        customers_table = dynamodb.Table(config.CUSTOMERS_TABLE)
 
-    # TODO: Instantiate and return the Agent
-    pass
+        order_key = {
+            "customer_id": customer_id,
+            "order_id": order_id
+        }
+
+        order = orders_table.get_item(
+            Key=order_key
+        ).get("Item")
+
+        customer = customers_table.get_item(
+            Key={"customer_id": customer_id}
+        ).get("Item")
+
+        if not order or not customer:
+            return {
+                "approved": False,
+                "message": "Order or customer not found."
+            }
+
+        if order.get("return_reference"):
+            return {
+                "approved": False,
+                "message": "A return has already been initiated.",
+                "return_reference": order["return_reference"]
+            }
+
+        tier = customer.get("tier")
+
+        if tier not in ("Standard", "Premium"):
+            return {
+                "approved": False,
+                "message": "Customer tier could not be verified."
+            }
+
+        return_window = 60 if tier == "Premium" else 30
+
+        order_date = datetime.strptime(
+            order["order_date"], "%Y-%m-%d"
+        ).date()
+
+        current_date = datetime.now(timezone.utc).date()
+        order_age = (current_date - order_date).days
+
+        if order_age < 0 or order_age > return_window:
+            return {
+                "approved": False,
+                "order_id": order_id,
+                "tier": tier,
+                "order_age_days": order_age,
+                "return_window_days": return_window,
+                "message": "Order is outside the eligible return window."
+            }
+
+        if order.get("status") != "delivered":
+            return {
+                "approved": False,
+                "message": "Only delivered orders can be returned."
+            }
+
+        return_reference = f"RET-{uuid.uuid4().hex[:8].upper()}"
+
+        try:
+            orders_table.update_item(
+                Key=order_key,
+                UpdateExpression=(
+                    "SET #status = :status, "
+                    "return_reference = :reference, "
+                    "return_reason = :reason, "
+                    "return_requested_at = :requested_at"
+                ),
+                ConditionExpression=(
+                    "#status = :delivered AND "
+                    "attribute_not_exists(return_reference)"
+                ),
+                ExpressionAttributeNames={
+                    "#status": "status"
+                },
+                ExpressionAttributeValues={
+                    ":status": "return_initiated",
+                    ":reference": return_reference,
+                    ":reason": reason,
+                    ":requested_at": datetime.now(
+                        timezone.utc
+                    ).isoformat(),
+                    ":delivered": "delivered"
+                }
+            )
+
+        except ClientError as error:
+            if (
+                error.response["Error"]["Code"]
+                == "ConditionalCheckFailedException"
+            ):
+                return {
+                    "approved": False,
+                    "message": "Order status changed or a return already exists."
+                }
+            raise
+
+        return {
+            "approved": True,
+            "customer_id": customer_id,
+            "order_id": order_id,
+            "tier": tier,
+            "order_age_days": order_age,
+            "return_window_days": return_window,
+            "return_reference": return_reference,
+            "status": "return_initiated",
+            "instructions": (
+                "Keep the return reference and prepare the "
+                "item for return. Refund processing follows "
+                "receipt and inspection of the returned item."
+            )
+        }
+
+    return Agent(
+        name="RefundAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[
+            get_inventory_context,
+            initiate_refund
+        ]
+    )
 
 
 # ───────────────────────────────────────────────────────
