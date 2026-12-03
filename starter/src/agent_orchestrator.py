@@ -220,67 +220,151 @@ def build_inventory_agent() -> Agent:
     """
     Build the Inventory Agent.
 
-    Gathers order and customer facts from DynamoDB. Does NOT make decisions -
-    only retrieves data for the OrchestratorAgent to share with downstream agents.
+    Gathers order and customer facts from DynamoDB.
+    Does not make refund or return eligibility decisions.
     """
 
-    # TODO: Create a BedrockModel using the WORKER model
-    pass
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1
+    )
 
-    # TODO: System prompt for the Inventory Agent
-    pass
+    system_prompt = """
+    You are NovaMart's Inventory Agent.
 
-    # TODO: Implement check_order_status
-    # NOTE: the Orders table has a COMPOSITE key (customer_id = partition key,
-    # order_id = sort key), so a get_item needs BOTH values. That is why this
-    # tool takes customer_id as well as order_id.
+    Your responsibility is to retrieve accurate order and
+    customer information from DynamoDB.
+
+    Rules:
+    - Use the provided tools to retrieve factual information.
+    - Always use the supplied customer ID.
+    - For a specific order, use check_order_status.
+    - For customer tier information, use get_customer_tier.
+    - For order history, use list_customer_orders.
+    - For return or refund requests, retrieve both the order
+      details and the customer's membership tier.
+    - Report order status, product, dates, price, quantity,
+      and customer tier when relevant.
+    - Never invent missing information.
+    - Never approve, deny, or initiate a refund.
+    - Never make return eligibility decisions.
+    - Return factual findings to the Orchestrator Agent.
+    """
+
     @tool
     def check_order_status(customer_id: str, order_id: str) -> dict:
         """
-        Look up one order in DynamoDB and report its status, product, dates
-        and amount. Reports facts only - it does NOT decide return eligibility.
+        Retrieve a specific customer's order from DynamoDB.
 
         Args:
-            customer_id: The customer's unique identifier (e.g. CUST-001)
-            order_id: The order identifier (e.g. ORD-27176)
+            customer_id: The customer's unique identifier.
+            order_id: The order's unique identifier.
 
         Returns:
-            Order record (order_id, status, product_name, order_date, price, ...)
-            or a not-found message
+            Order details or a not-found message.
         """
-        pass
+        table = dynamodb.Table(config.ORDERS_TABLE)
 
-    # TODO: Implement get_customer_tier
+        response = table.get_item(
+            Key={
+                "customer_id": customer_id,
+                "order_id": order_id
+            }
+        )
+
+        order = response.get("Item")
+
+        if not order:
+            return {
+                "found": False,
+                "message": "Order not found for this customer.",
+                "customer_id": customer_id,
+                "order_id": order_id
+            }
+
+        return {
+            "found": True,
+            "order": order
+        }
+
     @tool
     def get_customer_tier(customer_id: str) -> dict:
         """
-        Retrieve a customer's tier (Standard or Premium) from DynamoDB.
-        Standard customers have a 30-day return window; Premium customers have 60 days.
+        Retrieve a customer's membership tier and account details.
 
         Args:
-            customer_id: The customer's unique identifier
+            customer_id: The customer's unique identifier.
 
         Returns:
-            Customer profile including tier and account details
+            Customer profile or a not-found message.
         """
-        pass
+        table = dynamodb.Table(config.CUSTOMERS_TABLE)
 
-    # TODO: Implement list_customer_orders
+        response = table.get_item(
+            Key={"customer_id": customer_id}
+        )
+
+        customer = response.get("Item")
+
+        if not customer:
+            return {
+                "found": False,
+                "message": "Customer not found.",
+                "customer_id": customer_id
+            }
+
+        return {
+            "found": True,
+            "customer_id": customer_id,
+            "name": customer.get("name"),
+            "tier": customer.get("tier"),
+            "account_created": customer.get("account_created"),
+            "total_orders": int(customer.get("total_orders", 0))
+        }
+
     @tool
     def list_customer_orders(customer_id: str) -> dict:
         """
-        Retrieve all orders for a customer from DynamoDB.
+        Retrieve all orders belonging to a customer.
 
         Args:
-            customer_id: The customer's unique identifier
+            customer_id: The customer's unique identifier.
 
         Returns:
-            List of all orders with order_id, status, order_date, and amount
+            Customer orders and the total number of orders found.
         """
-        pass
+        table = dynamodb.Table(config.ORDERS_TABLE)
 
-    # TODO: Instantiate and return the Agent
-    pass
+        response = table.query(
+            KeyConditionExpression=Key("customer_id").eq(customer_id)
+        )
+
+        orders = response.get("Items", [])
+
+        while "LastEvaluatedKey" in response:
+            response = table.query(
+                KeyConditionExpression=Key("customer_id").eq(customer_id),
+                ExclusiveStartKey=response["LastEvaluatedKey"]
+            )
+            orders.extend(response.get("Items", []))
+
+        return {
+            "customer_id": customer_id,
+            "order_count": len(orders),
+            "orders": orders
+        }
+
+    return Agent(
+        name="InventoryAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[
+            check_order_status,
+            get_customer_tier,
+            list_customer_orders
+        ]
+    )
 
 
 # ───────────────────────────────────────────────────────
