@@ -889,117 +889,303 @@ def build_communication_agent() -> Agent:
 # ───────────────────────────────────────────────────────
 
 def build_orchestrator_agent(
-    inventory_agent:      Agent,
-    refund_agent:         Agent,
-    policy_agent:         Agent,
-    communication_agent:  Agent,
+    inventory_agent: Agent,
+    refund_agent: Agent,
+    policy_agent: Agent,
+    communication_agent: Agent,
 ) -> Agent:
     """
-    Build the Orchestrator Agent that routes requests and manages WorkflowState.
+    Build the Orchestrator Agent that routes requests
+    and manages shared WorkflowState.
     """
 
-    # TODO: Create a BedrockModel using the ORCHESTRATOR model
-    pass
+    model = BedrockModel(
+        model_id=config.ORCHESTRATOR_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.0
+    )
 
-    # TODO: System prompt for the Orchestrator
-    # For arithmetic, skip Inventory, Policy and Refund, but still call
-    # CommunicationAgent last. Round currency only after the full calculation.
-    pass
+    system_prompt = """
+    You are NovaMart's Orchestrator Agent.
 
-    # Each routing tool follows the same pattern:
-    #   1. read the current WorkflowState  (_read_workflow_state)
-    #   2. invoke the worker agent
-    #   3. write its result back with optimistic locking
-    #      (_update_workflow_state(session_id, {'<column>': text}, expected_version))
-    # The terminal trace UI can show each step: call trace.step_start('inventory_agent')
-    # before the worker runs and trace.step_done('inventory_agent', old_version) after.
+    Your responsibility is to coordinate specialized
+    agents and manage the customer support workflow.
 
-    # TODO: Implement route_to_inventory_agent
+    Mandatory workflow rules:
+
+    1. Always call initialize_session first using the
+       supplied session ID and customer ID.
+
+    2. Route requests according to their intent:
+
+       ORDER STATUS, ORDER HISTORY, AND ACCOUNT QUESTIONS:
+       - Call route_to_inventory_agent.
+       - For account and membership-tier questions,
+         use InventoryAgent, not PolicyAgent.
+
+       RETURN AND REFUND REQUESTS:
+       - Call route_to_inventory_agent first.
+       - Then call route_to_refund_agent.
+       - RefundAgent must use verified inventory facts
+         before making eligibility decisions.
+
+       POLICY QUESTIONS:
+       - Call route_to_policy_agent for questions about
+         return policies, shipping, or warranties.
+       - Do not retrieve customer orders unless the
+         question requires customer-specific facts.
+
+       ARITHMETIC AND GENERAL QUESTIONS:
+       - Skip InventoryAgent, PolicyAgent, and RefundAgent
+         when their findings are not required.
+       - Route directly to CommunicationAgent after
+         initializing the session.
+       - For currency calculations, round only after
+         completing the full calculation.
+
+    3. Always call route_to_communication_agent LAST,
+       after all relevant worker agents have completed.
+
+    4. Pass the customer's original request and supplied
+       identifiers accurately to routing tools.
+
+    5. Never invent customer IDs, session IDs, order
+       details, policies, or refund decisions.
+
+    6. Never compose the final customer-facing response
+       yourself. Return the CommunicationAgent's final
+       response without changing its content.
+
+    7. Do not call additional routing tools after
+       CommunicationAgent has completed.
+    """
+
     @tool
-    def route_to_inventory_agent(session_id: str, customer_id: str, request: str) -> str:
+    def route_to_inventory_agent(
+        session_id: str,
+        customer_id: str,
+        request: str
+    ) -> str:
         """
-        Route an order-related request to the Inventory Agent to gather order facts.
-        Call this FIRST for any request involving order status, history, or returns.
+        Route an order or account request to InventoryAgent.
 
         Args:
-            session_id:  The current session identifier (from the customer request)
-            customer_id: The customer's unique identifier
-            request:     The customer's original request
+            session_id: The current session identifier.
+            customer_id: The customer's unique identifier.
+            request: The customer's original request.
 
         Returns:
-            Inventory facts retrieved by the InventoryAgent
+            Verified inventory and customer facts.
         """
-        pass
+        state = _read_workflow_state(session_id)
 
-    # TODO: Implement route_to_policy_agent
+        if not state:
+            return "Workflow session has not been initialized."
+
+        if state.get("customer_id") != customer_id:
+            return "Customer ID does not match the workflow session."
+
+        old_version = int(state["version"])
+
+        trace.step_start("inventory_agent")
+
+        result = str(inventory_agent(
+            f"Session ID: {session_id}\n"
+            f"Customer ID: {customer_id}\n"
+            f"Customer request: {request}"
+        ))
+
+        _update_workflow_state(
+            session_id,
+            {"inventory_agent": result},
+            old_version
+        )
+
+        trace.step_done("inventory_agent", old_version)
+
+        return result
+
     @tool
-    def route_to_policy_agent(session_id: str, request: str) -> str:
+    def route_to_policy_agent(
+        session_id: str,
+        request: str
+    ) -> str:
         """
-        Route a policy question to the Policy Agent (multi-agent RAG).
-        Call this for questions about return policies, shipping, or warranties.
+        Route a policy question to PolicyAgent.
 
         Args:
-            session_id: The current session identifier
-            request:    The customer's policy question
+            session_id: The current session identifier.
+            request: The customer's policy question.
 
         Returns:
-            Policy information retrieved and synthesized by PolicyAgent
+            Grounded policy findings from the Knowledge Bases.
         """
-        pass
+        state = _read_workflow_state(session_id)
 
-    # TODO: Implement route_to_refund_agent
+        if not state:
+            return "Workflow session has not been initialized."
+
+        old_version = int(state["version"])
+
+        trace.step_start("policy_agent")
+
+        result = str(policy_agent(
+            f"Session ID: {session_id}\n"
+            f"Customer policy question: {request}"
+        ))
+
+        _update_workflow_state(
+            session_id,
+            {"policy_agent": result},
+            old_version
+        )
+
+        trace.step_done("policy_agent", old_version)
+
+        return result
+
     @tool
-    def route_to_refund_agent(session_id: str, customer_id: str, request: str) -> str:
+    def route_to_refund_agent(
+        session_id: str,
+        customer_id: str,
+        request: str
+    ) -> str:
         """
-        Route a return/refund request to the Refund Agent.
-        Call this AFTER route_to_inventory_agent has gathered order facts.
+        Route a return or refund request to RefundAgent
+        after InventoryAgent has gathered verified facts.
 
         Args:
-            session_id:  The current session identifier
-            customer_id: The customer's unique identifier
-            request:     The return/refund request
+            session_id: The current session identifier.
+            customer_id: The customer's unique identifier.
+            request: The customer's return or refund request.
 
         Returns:
-            Refund decision from the RefundAgent
+            Return eligibility decision and confirmation.
         """
-        pass
+        state = _read_workflow_state(session_id)
 
-    # TODO: Implement route_to_communication_agent
+        if not state:
+            return "Workflow session has not been initialized."
+
+        if state.get("customer_id") != customer_id:
+            return "Customer ID does not match the workflow session."
+
+        if not state.get("inventory_agent"):
+            return "InventoryAgent must gather order facts first."
+
+        old_version = int(state["version"])
+
+        trace.step_start("refund_agent")
+
+        result = str(refund_agent(
+            f"Session ID: {session_id}\n"
+            f"Customer ID: {customer_id}\n"
+            f"Customer request: {request}\n"
+            "Read inventory context before making a decision."
+        ))
+
+        _update_workflow_state(
+            session_id,
+            {"refund_agent": result},
+            old_version
+        )
+
+        trace.step_done("refund_agent", old_version)
+
+        return result
+
     @tool
-    def route_to_communication_agent(session_id: str, customer_id: str,
-                                     original_request: str) -> str:
+    def route_to_communication_agent(
+        session_id: str,
+        customer_id: str,
+        original_request: str
+    ) -> str:
         """
-        Route to the Communication Agent to compose the final customer response.
-        Call this LAST - after all relevant worker agents have run.
+        Route to CommunicationAgent to compose the final
+        customer-facing response. Call this last.
 
         Args:
-            session_id:       The current session identifier
-            customer_id:      The customer's unique identifier
-            original_request: The customer's original message
+            session_id: The current session identifier.
+            customer_id: The customer's unique identifier.
+            original_request: The customer's original message.
 
         Returns:
-            Final customer-facing response drafted by CommunicationAgent
+            Final customer-facing response.
         """
-        pass
+        state = _read_workflow_state(session_id)
 
-    # TODO: Implement initialize_session
+        if not state:
+            return "Workflow session has not been initialized."
+
+        if state.get("customer_id") != customer_id:
+            return "Customer ID does not match the workflow session."
+
+        old_version = int(state["version"])
+
+        trace.step_start("communication_agent")
+
+        result = str(communication_agent(
+            f"Session ID: {session_id}\n"
+            f"Customer ID: {customer_id}\n"
+            f"Original customer request: {original_request}\n"
+            "Read the complete workflow context and compose "
+            "the final customer-facing response. For currency "
+            "calculations, round only after the full calculation."
+        ))
+
+        _update_workflow_state(
+            session_id,
+            {"communication_agent": result},
+            old_version
+        )
+
+        trace.step_done("communication_agent", old_version)
+
+        return result
+
     @tool
-    def initialize_session(session_id: str, customer_id: str) -> str:
+    def initialize_session(
+        session_id: str,
+        customer_id: str
+    ) -> str:
         """
-        Create a blank WorkflowState record at the start of each new session.
-        Call this at the VERY BEGINNING of processing every customer request.
+        Initialize shared WorkflowState at the beginning
+        of a customer support session.
 
         Args:
-            session_id:  A unique identifier for this session
-            customer_id: The customer's identifier
+            session_id: A unique session identifier.
+            customer_id: The customer's unique identifier.
 
         Returns:
-            Confirmation that the session was initialized
+            Session initialization confirmation.
         """
-        pass
+        state = _read_workflow_state(session_id)
 
-    # TODO: Instantiate and return the OrchestratorAgent
-    pass
+        if state:
+            if state.get("customer_id") != customer_id:
+                return "Customer ID does not match the existing session."
+
+            return f"Session {session_id} is already initialized."
+
+        _create_workflow_state(session_id, customer_id)
+
+        return (
+            f"Session {session_id} initialized successfully "
+            f"for customer {customer_id}."
+        )
+
+    return Agent(
+        name="OrchestratorAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[
+            initialize_session,
+            route_to_inventory_agent,
+            route_to_policy_agent,
+            route_to_refund_agent,
+            route_to_communication_agent
+        ]
+    )
 
 
 # ═══════════════════════════════════════════════════════
