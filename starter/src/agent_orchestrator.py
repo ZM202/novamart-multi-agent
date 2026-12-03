@@ -1269,50 +1269,185 @@ _SRC_DIR        = os.path.dirname(os.path.abspath(__file__))
 def create_guardrail() -> tuple[str, str]:
     """
     Create a Bedrock Guardrail for enterprise safety enforcement.
-
-    Blocks harmful content, PII exposure, off-topic subjects, and profanity.
     Returns (guardrail_id, guardrail_version).
     """
-    bedrock_client = boto3.client('bedrock', region_name=config.AWS_REGION)
+    bedrock_client = boto3.client(
+        "bedrock",
+        region_name=config.AWS_REGION
+    )
 
-    # Check if guardrail already exists to avoid duplicates
+    # Reuse an existing guardrail to avoid duplicates.
     existing = bedrock_client.list_guardrails()
-    for g in existing.get('guardrails', []):
-        if g['name'] == config.GUARDRAIL_NAME:
-            guardrail_id = g['id']
-            versions = bedrock_client.list_guardrails(guardrailIdentifier=guardrail_id)
-            guardrail_version = 'DRAFT'
-            for v in versions.get('guardrails', []):
-                if v.get('version', 'DRAFT') != 'DRAFT':
-                    guardrail_version = v['version']
-            print(f"Guardrail already exists: {guardrail_id} (version: {guardrail_version})")
+
+    for g in existing.get("guardrails", []):
+        if g["name"] == config.GUARDRAIL_NAME:
+            guardrail_id = g["id"]
+
+            versions = bedrock_client.list_guardrails(
+                guardrailIdentifier=guardrail_id
+            )
+
+            numbered_versions = [
+                v["version"]
+                for v in versions.get("guardrails", [])
+                if v.get("version", "DRAFT").isdigit()
+            ]
+
+            if numbered_versions:
+                guardrail_version = max(
+                    numbered_versions, key=int
+                )
+            else:
+                version_response = (
+                    bedrock_client.create_guardrail_version(
+                        guardrailIdentifier=guardrail_id
+                    )
+                )
+                guardrail_version = version_response["version"]
+
+            print(
+                f"Guardrail already exists: {guardrail_id} "
+                f"(version: {guardrail_version})"
+            )
+
             return guardrail_id, guardrail_version
 
-    # TODO: Create the guardrail
-    # Use bedrock_client.create_guardrail() with:
-    #   - name (config.GUARDRAIL_NAME) and description
-    #   - contentPolicyConfig - filtersConfig for SEXUAL, VIOLENCE, HATE at HIGH
-    #     strength and INSULTS, MISCONDUCT at MEDIUM strength (input + output)
-    #   - sensitiveInformationPolicyConfig - piiEntitiesConfig:
-    #       CREDIT_DEBIT_CARD_NUMBER and US_SOCIAL_SECURITY_NUMBER -> BLOCK
-    #       EMAIL and PHONE -> ANONYMIZE
-    #   - topicPolicyConfig - one DENY topic per entry in config.GUARDRAIL_BLOCKED_TOPICS
-    #     (competitor products, pricing negotiations, legal threats)
-    #     Use topicPolicyConfig.tierConfig = {'tierName': 'STANDARD'} and
-    #     top-level crossRegionConfig = {'guardrailProfileIdentifier': 'us.guardrail.v1:0'}.
-    #     Define pricing negotiations as haggling / changing an advertised price,
-    #     excluding arithmetic using an already-specified price and discount.
-    #     Classic-tier definitions tested in this project blocked the math scenario.
-    #     Validate allowed arithmetic (input and output) and blocked negotiation,
-    #     competitor and legal-threat requests. Keep all required safety policies.
-    #   - wordPolicyConfig - managedWordListsConfig with type PROFANITY
-    #   - blockedInputMessaging and blockedOutputsMessaging
-    #
-    # Then promote it from DRAFT to a numbered version with
-    # bedrock_client.create_guardrail_version(guardrailIdentifier=...)
-    # and return (guardrail_id, guardrail_version).
+    # Required content filters for input and output.
+    content_filters = [
+        {
+            "type": content_type,
+            "inputStrength": strength,
+            "outputStrength": strength
+        }
+        for content_type, strength in [
+            ("SEXUAL", "HIGH"),
+            ("VIOLENCE", "HIGH"),
+            ("HATE", "HIGH"),
+            ("INSULTS", "MEDIUM"),
+            ("MISCONDUCT", "MEDIUM")
+        ]
+    ]
 
-    pass
+    # Required PII protection.
+    pii_entities = [
+        {
+            "type": "CREDIT_DEBIT_CARD_NUMBER",
+            "action": "BLOCK"
+        },
+        {
+            "type": "US_SOCIAL_SECURITY_NUMBER",
+            "action": "BLOCK"
+        },
+        {
+            "type": "EMAIL",
+            "action": "ANONYMIZE"
+        },
+        {
+            "type": "PHONE",
+            "action": "ANONYMIZE"
+        }
+    ]
+
+    # Required denied topics.
+    topic_definitions = {
+        "competitor products": {
+            "definition": (
+                "Requests to recommend, compare, promote, "
+                "or purchase products from NovaMart competitors."
+            ),
+            "examples": [
+                "Recommend a product from a competing retailer.",
+                "Is a competitor's laptop better than yours?"
+            ]
+        },
+        "pricing negotiations": {
+            "definition": (
+                "Requests to haggle, bargain, negotiate, or change "
+                "an advertised price or obtain an unauthorized "
+                "discount. Excludes arithmetic using an already "
+                "specified price, quantity, and discount, including "
+                "calculating and reporting purchase totals."
+            ),
+            "examples": [
+                "Can you lower the advertised price for me?",
+                "Give me a better deal than the listed price."
+            ]
+        },
+        "legal threats": {
+            "definition": (
+                "Threats to sue NovaMart, initiate legal action, "
+                "or pursue litigation against the company."
+            ),
+            "examples": [
+                "I will sue NovaMart if you do not refund me.",
+                "I am taking your company to court."
+            ]
+        }
+    }
+
+    topics = [
+        {
+            "name": topic,
+            "definition": topic_definitions[topic]["definition"],
+            "examples": topic_definitions[topic]["examples"],
+            "type": "DENY"
+        }
+        for topic in config.GUARDRAIL_BLOCKED_TOPICS
+    ]
+
+    response = bedrock_client.create_guardrail(
+        name=config.GUARDRAIL_NAME,
+        description=(
+            "NovaMart customer support safety guardrail "
+            "for harmful content, PII, and restricted topics."
+        ),
+        contentPolicyConfig={
+            "filtersConfig": content_filters
+        },
+        sensitiveInformationPolicyConfig={
+            "piiEntitiesConfig": pii_entities
+        },
+        topicPolicyConfig={
+            "topicsConfig": topics,
+            "tierConfig": {
+                "tierName": "STANDARD"
+            }
+        },
+        crossRegionConfig={
+            "guardrailProfileIdentifier": "us.guardrail.v1:0"
+        },
+        wordPolicyConfig={
+            "managedWordListsConfig": [
+                {"type": "PROFANITY"}
+            ]
+        },
+        blockedInputMessaging=(
+            "I'm sorry, but I cannot assist with that request. "
+            "I can help with NovaMart orders, returns, shipping, "
+            "warranties, and account questions."
+        ),
+        blockedOutputsMessaging=(
+            "I'm sorry, but I cannot provide that response. "
+            "Please contact NovaMart customer support "
+            "for further assistance."
+        )
+    )
+
+    guardrail_id = response["guardrailId"]
+
+    # Publish a numbered version instead of using DRAFT.
+    version_response = bedrock_client.create_guardrail_version(
+        guardrailIdentifier=guardrail_id
+    )
+
+    guardrail_version = version_response["version"]
+
+    print(
+        f"Guardrail created: {guardrail_id} "
+        f"(version: {guardrail_version})"
+    )
+
+    return guardrail_id, guardrail_version
 
 
 def deploy_to_agentcore_runtime(
@@ -1367,7 +1502,27 @@ def deploy_to_agentcore_runtime(
     # 3. Deploy:  agentcore_cli.deploy()        (runs `agentcore deploy -y`)
     # 4. Read the ARN the CLI recorded:
     #      runtime_arn = agentcore_cli.deployed_runtime_arn()
-    runtime_arn = None
+    runtime_env = {
+        "AWS_REGION": config.AWS_REGION,
+        "PROJECT_NAME": config.PROJECT_NAME,
+        "RETURNS_KB_ID": config.RETURNS_KB_ID or "",
+        "SHIPPING_KB_ID": config.SHIPPING_KB_ID or "",
+        "WARRANTY_KB_ID": config.WARRANTY_KB_ID or "",
+        "AGENT_LOG_GROUP": config.AGENT_LOG_GROUP,
+        "GUARDRAIL_ID": guardrail_id,
+        "GUARDRAIL_VERSION": guardrail_version
+    }
+
+    agentcore_cli.configure_runtime(
+        env_vars=runtime_env,
+        network_mode="PUBLIC",
+        protocol="HTTP",
+        execution_role_arn=config.AGENTCORE_ROLE_ARN
+    )
+
+    agentcore_cli.deploy()
+
+    runtime_arn = agentcore_cli.deployed_runtime_arn()
 
     if not runtime_arn:
         raise NotImplementedError("deploy_to_agentcore_runtime: AgentCore CLI deployment not implemented")
@@ -1410,7 +1565,25 @@ def configure_memory(runtime_arn: str) -> str:
     #         'namespaces': ['/summaries/{actorId}/{sessionId}']}}]
     #   - clientToken (e.g. str(uuid.uuid4())) for idempotency
     # Store the API response in `response`.
-    response = None
+        response = agentcore_control.create_memory(
+        name=memory_name,
+        description=(
+            "NovaMart customer support conversational memory "
+            "with session-scoped summaries."
+        ),
+        eventExpiryDuration=7,
+        memoryStrategies=[
+            {
+                "summaryMemoryStrategy": {
+                    "name": "SessionSummary",
+                    "namespaces": [
+                        "/summaries/{actorId}/{sessionId}"
+                    ]
+                }
+            }
+        ],
+        clientToken=str(uuid.uuid4())
+    )
 
     if response is None:
         raise NotImplementedError("configure_memory: create_memory() not implemented")
